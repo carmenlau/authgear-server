@@ -19,6 +19,7 @@
   * [Account Linking by Login IDs](#account-linking-by-login-ids)
     * [Defaults of Account Linking of Login IDs](#defaults-of-account-linking-of-login-ids)
   * [Account Linking in Promote Flow](#account-linking-in-promote-flow)
+  * [Account Linking in Login Flow](#account-linking-in-login-flow)
   * [Usecases](#usecases)
     * [Common Cases](#common-cases)
     * [Edge Cases](#edge-cases)
@@ -30,7 +31,7 @@
 
 A single user could have accounts in multiple identity providers, such as Google, Facebook, Github. We want to provide a way to identify and link accounts from different identity providers into a single authgear account.
 
-This spec documents a feature that allows users to link a oauth account to an existing authgear account during the signup flow.
+This spec documents a feature that allows users to link a oauth account to an existing authgear account during the signup flow or the login flow.
 
 ## Configuration
 
@@ -443,6 +444,20 @@ Account linking can occur in promote flow, however, only `error` is allowed to b
 This is because currently prmote flow does not support logging in to existing user in promote flow. So actions such as `login_and_link` which actually logged in to an existing user is also not possible at the moment. However, this restriction could be relaxed after we supported logging in to an existing user in promote flow.
 
 Any action set in `authentication_flow.account_linking` will be treated as error. And `action` in `signup_flows.account_linking` only allows `error` as value.
+
+## Account Linking in Login Flow
+
+Account linking also occurs in the `identify` step of a login flow, when the user identifies with `oauth` and the OAuth identity does not belong to any user. The identity is matched against existing identities with `account_linking.oauth`, as described in [Defining Linkings](#defining-linkings).
+
+| Matched identities | Result |
+|---|---|
+| None | The login fails because the user is not found. |
+| At least one with `action: error` | The login fails because the user is not found. The error names the existing identity. |
+| All with `action: login_and_link` | The user selects one of the matched identities, and continues the current login flow as the user of that identity. When the login flow completes, the OAuth identity is added to that user. |
+
+- The user must log in as the user of the selected identity. Logging in as any other user fails.
+- Only `account_linking.oauth` applies. Login flows have no `account_linking` in their steps, and `login_flow` does not apply, because the user is already in a login flow.
+- Login IDs and LDAP identities are not linked in a login flow. A reauth flow does not link.
 
 ## Usecases
 
