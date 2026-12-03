@@ -1,0 +1,122 @@
+# Webhook events for role and group changes
+
+> **Research notes, not a spec.** This file records the options considered for the design. Remove it once the design is confirmed and written up in `docs/specs/`.
+
+Context: [authgear/authgear-server#5867](https://github.com/authgear/authgear-server/issues/5867)
+
+## Background
+
+- **The concern:** adding a role to a group could send one webhook per member. For example, a 1k-member group means 1k webhooks from a single Admin API call.
+- **Decisions so far:**
+  - **One webhook per mutation.** Each Admin API mutation sends exactly one webhook. Affected users are listed in `affected_user_ids`, capped at 1,000. Above the cap, `affected_user_ids_truncated: true` tells the receiver to page through the Admin API (`Group.users`, `Role.users`). Delete events are the exception and may send the full list, because a deleted group or role can't be queried afterwards.
+  - **Events are a prompt to re-check, not a change log.** Non-blocking webhooks have no ordering and no retry. That's true of every event today, not just these. Receivers should re-read `User.effectiveRoles` for the affected users instead of applying changes in order.
+- **No events for:**
+  - user import, which uses `RawCommands` and sends no webhooks today
+  - blocking hook mutations, which are covered by `user.created`
+  - `createRole` / `createGroup`
+  - deleting or anonymizing a user, which are covered by `user.deleted` / `user.anonymized`
+
+## How other providers design these events
+
+| Provider | Role and group events | Granularity | Fan-out when a role is added to a group | Delivery promise |
+|---|---|---|---|---|
+| **Auth0** (Event Streams) | `user.role.assigned` / `.deleted`, `group.member.added` / `.deleted`, `group.role.assigned` / `.deleted`, `role.created` / `.updated` / `.deleted`, `group.created` / `.updated` / `.deleted`, plus `organization.*` versions of each | One event per link: exactly one user and one role, or one group and one member | **None.** The `group.role.assigned` payload holds only `group`, `role` and `created_at`, with no member list. The receiver works out who's affected. | The best-practices page tells receivers to remove duplicates and handle ordering themselves |
+| **WorkOS** | `role.*`, `organization_role.*`, `permission.*`, `organization_membership.created` / `.updated` / `.deleted`, `group.member_added` / `_removed`, `dsync.group.user_added` / `_removed` | A role change on a member arrives as `organization_membership.updated`, a snapshot of the membership rather than a "role assigned" event | n/a: no group-to-role model found | Webhooks: "no guarantee of order on receipt." They recommend their pull-based Events API for syncing state |
+| **Clerk** | `organizationMembership.created` / `.updated` / `.deleted` | Snapshot of the membership, including `role` and `permissions` | n/a | n/a |
+| **Okta** | `group.user_membership.add` / `.remove` | One event per user per group | Didn't find per-member events for group-level assignments | n/a |
+| **Keycloak** | Admin events grouped by **resource type and operation**: `GROUP_MEMBERSHIP`, `REALM_ROLE_MAPPING` and `CLIENT_ROLE_MAPPING`, each with `CREATE` / `DELETE`. The resource path tells apart a role mapped to a user from one mapped to a group | A few resource types, with the action as a field | None; it's one admin event | No webhooks built in; they come from an extension (p2-inc/keycloak-events) |
+| **Microsoft Graph** | Change notifications on `/groups/{id}/members` and `/users/{id}`. "Basic" notifications carry **only the ID**, and you fetch the rest (`members@delta`) | One kind of notification per resource | Notifies on the group; no per-member fan-out | Designed as "something changed, go fetch it" |
+
+**What we didn't check:** whether Auth0's bulk Management API calls (e.g. assigning one role to many users) send one event per user or one in total. Their payload holds a single `user` and a single `role`, which suggests one per user, but this isn't confirmed.
+
+### What the research shows
+
+1. **Nobody fans out a role-on-group change to every member.** Auth0, Keycloak and Graph all send one event about the group. That backs the original worry and the group-level approach.
+2. **Nobody names events after the API call.** Auth0 and Okta name the link that changed (user–role, group–member, group–role), not the direction of the call. Auth0 has `group.member.added` but no separate `user.group.added`. Our first draft had 16 events because it copied the mutations' direction, and that's the part that can be cut.
+3. **Nobody promises ordering on webhooks.** Auth0 and WorkOS both push ordering and duplicate removal onto the receiver. Graph goes further and treats notifications as a prompt to fetch the current state. That supports our "prompt to re-check" contract.
+
+## Ways to cut the 16 events down
+
+### N1: one event per kind of link, ignoring call direction (10 events)
+
+Like Auth0, but each event carries lists so one mutation still sends one webhook.
+
+| Event | Sent by |
+|---|---|
+| `user_role.added` / `.removed` | `addRoleToUsers`, `addUserToRoles` and the matching removes |
+| `user_group.added` / `.removed` | `addGroupToUsers`, `addUserToGroups` and the matching removes |
+| `group_role.added` / `.removed` | `addRoleToGroups`, `addGroupToRoles` and the matching removes |
+| `role.updated` / `.deleted` | `updateRole` (key changed), `deleteRole` |
+| `group.updated` / `.deleted` | `updateGroup` (key changed), `deleteGroup` |
+
+```json
+{ "type": "user_role.added",
+  "payload": { "users": [{"id": "..."}], "roles": [{"key": "reader"}],
+               "affected_user_ids": ["..."], "affected_user_ids_truncated": false } }
+```
+
+- The payload lists both sides. `addRoleToUsers` gives 1 role and N users; `addUserToRoles` gives 1 user and N roles. The pair count is roles × users, but one side always has a single item.
+- **Pros:** The names describe what changed. It's close to Auth0, so the shape will feel familiar. Customers can subscribe only to what they care about, e.g. just `group_role.*`.
+- **Cons:** It's still 10 events, and each receiver handles them all the same way anyway.
+
+### N2: three link events with the action as a field (7 events)
+
+Keycloak's model: `user_role.changed`, `user_group.changed` and `group_role.changed`, each with `"action": "added" | "removed"`, plus `role.updated` / `.deleted` and `group.updated` / `.deleted` as in N1.
+
+- **Pros:** Fewer event types, and the payload stays self-describing.
+- **Cons:** Breaks the `noun.verb` naming the rest of our catalog uses (`identity.oauth.connected`, `user.profile.updated`). Customers can't subscribe to only "removed" changes.
+
+### N3: one event, with the reason as data (1 event, recommended)
+
+Graph's model:
+
+```json
+{ "type": "user.access.changed",
+  "payload": {
+    "cause": {
+      "type": "group_role.added",
+      "roles":  [{"id": "...", "key": "user:delete"}],
+      "groups": [{"id": "...", "key": "admin"}]
+    },
+    "affected_user_ids": ["..."],
+    "affected_user_ids_truncated": false
+  } }
+```
+
+- `cause.type` takes the 10 values from N1 as an enum, carried as data instead of as event types.
+- **Pros:**
+  - It fits the "prompt to re-check" contract we already decided on. Every receiver does the same thing: re-check `User.effectiveRoles` for `affected_user_ids`. One event type matches that.
+  - Customers subscribe once. A new cause later (e.g. if import starts sending events) is a new enum value, not a new event that existing customers silently miss.
+  - Smallest public surface to support long term.
+- **Cons:**
+  - Customers can't filter by cause when subscribing; they get all of them and filter in code.
+  - Each `cause` type has its own payload shape, so the docs need one schema per cause.
+  - It reads less naturally than Auth0-style names.
+- The name `user.access.changed` is a placeholder. `user.roles.changed` or `user.authorization.changed` would also work.
+
+## Recommendation
+
+**N3**, because:
+
+- We've already said these events are a prompt to re-check, not a change log.
+- The research shows the providers with fine-grained events (Auth0, WorkOS) still leave ordering and duplicates to the receiver, so their extra event types don't give receivers stronger guarantees.
+- The customer re-checks all of a user's roles on any change, and N3 maps onto that exactly.
+
+If the team prefers names that match the industry, **N1** is the fallback. It's close to Auth0's catalog and still cuts the 16 events to 10 without losing anything.
+
+## Sources
+
+- [Auth0 event types](https://auth0.com/docs/customize/events/event-types)
+- [Auth0 group.role.assigned](https://auth0.com/docs/events/group/group.role.assigned)
+- [Auth0 user.role.assigned](https://auth0.com/docs/events/user/user.role.assigned)
+- [Auth0 group.member.added](https://auth0.com/docs/events/group/group.member.added)
+- [Auth0 events best practices](https://auth0.com/docs/customize/events/events-best-practices)
+- [WorkOS events](https://workos.com/docs/events)
+- [WorkOS data syncing (webhooks vs Events API)](https://workos.com/docs/events/data-syncing)
+- [WorkOS roles and permissions](https://workos.com/docs/authkit/roles-and-permissions.md)
+- [Clerk organization memberships](https://clerk.com/docs/reference/backend-api/tag/Organization-Memberships)
+- [Okta: User Added to Group event](https://help.okta.com/wf/en-us/Content/Topics/workflows/connector-reference/okta/events/useraddedtogroupmembership.htm)
+- [Keycloak admin event ResourceType](https://www.keycloak.org/docs-api/26.2.1/javadocs/org/keycloak/events/admin/ResourceType.html)
+- [Keycloak event-driven ingestion (Red Hat)](https://developers.redhat.com/articles/2025/08/27/event-driven-ingestion-keycloak-entities)
+- [Microsoft Graph change notifications](https://learn.microsoft.com/en-us/graph/change-notifications-overview)
+- [Microsoft Graph group delta](https://learn.microsoft.com/en-us/graph/api/group-delta)
