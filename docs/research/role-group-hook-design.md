@@ -80,10 +80,50 @@ So Auth0 keeps per-pair events and bounds the fan-out by limiting the input size
 ### What the research shows
 
 1. **Nobody fans out a role-on-group change to every member.** Auth0, Keycloak and Graph all send one event about the group. That backs the original worry and the group-level approach.
-2. **Nobody names events after the API call.** Auth0 and Okta name the link that changed (user–role, group–member, group–role), not the direction of the call. Auth0 has `group.member.added` but no separate `user.group.added`. Our first draft had 16 events because it copied the mutations' direction, and that's the part that can be cut.
+2. **Nobody names events after the API call.** Auth0 and Okta name the link that changed (user–role, group–member, group–role), not the direction of the call. Auth0 has `group.member.added` but no separate `user.group.added`. Option N0 below has 16 events because it copies the mutations' direction, and that's the part the other options cut.
 3. **Nobody promises ordering on webhooks.** Auth0 and WorkOS both push ordering and duplicate removal onto the receiver. Graph goes further and treats notifications as a prompt to fetch the current state. That supports our "prompt to re-check" contract.
 
-## Ways to cut the 16 events down
+## Options for the event list
+
+| Option | Events | Naming | Subscription filtering | Closest precedent |
+|---|---|---|---|---|
+| N0 | 16 | One per Admin API mutation | Per mutation | Our own `admin_api.mutation.*` audit events |
+| N1 | 10 | One per kind of link | Per link and action | Auth0 |
+| N2 | 7 | One per kind of link, action as a field | Per link | Keycloak |
+| N3 | 1 | One event, cause as data | None | Microsoft Graph |
+
+All four options share the same rules: one webhook per mutation, `affected_user_ids` capped with a `truncated` flag, and the "prompt to re-check" contract. They differ only in how the event types are named and split.
+
+### N0: one event per Admin API mutation (16 events)
+
+Each mutation that can change a user's roles maps to its own event. The subject of the name is the single item in the mutation.
+
+| Admin API mutation | Event | Payload | `affected_user_ids` |
+|---|---|---|---|
+| `addRoleToUsers(roleKey, userIDs[])` | `role.users.added` | `role`, `users[]` | the input users |
+| `removeRoleFromUsers(roleKey, userIDs[])` | `role.users.removed` | `role`, `users[]` | the input users |
+| `addUserToRoles(userID, roleKeys[])` | `user.roles.added` | `user`, `roles[]` | `[user]` |
+| `removeUserFromRoles(userID, roleKeys[])` | `user.roles.removed` | `user`, `roles[]` | `[user]` |
+| `addGroupToUsers(groupKey, userIDs[])` | `group.users.added` | `group`, `users[]` | the input users |
+| `removeGroupFromUsers(groupKey, userIDs[])` | `group.users.removed` | `group`, `users[]` | the input users |
+| `addUserToGroups(userID, groupKeys[])` | `user.groups.added` | `user`, `groups[]` | `[user]` |
+| `removeUserFromGroups(userID, groupKeys[])` | `user.groups.removed` | `user`, `groups[]` | `[user]` |
+| `addRoleToGroups(roleKey, groupKeys[])` | `role.groups.added` | `role`, `groups[]` | members of those groups |
+| `removeRoleFromGroups(roleKey, groupKeys[])` | `role.groups.removed` | `role`, `groups[]` | members of those groups |
+| `addGroupToRoles(groupKey, roleKeys[])` | `group.roles.added` | `group`, `roles[]` | members of the group |
+| `removeGroupFromRoles(groupKey, roleKeys[])` | `group.roles.removed` | `group`, `roles[]` | members of the group |
+| `deleteRole` | `role.deleted` | `role`, `groups[]` that had it | direct holders plus members of those groups |
+| `deleteGroup` | `group.deleted` | `group`, `roles[]` it granted | members |
+| `updateRole` (key changed) | `role.updated` | `role`, `old_key` | direct holders plus members of groups that have it |
+| `updateGroup` (key changed) | `group.updated` | `group`, `old_key` | members |
+
+- **Pros:**
+  - Each event maps one-to-one to a mutation, so it's the simplest to implement: one new payload type next to each existing `admin_api.mutation.*` dispatch.
+  - The payload matches the mutation's input exactly, so it's easy to document and test.
+- **Cons:**
+  - The event type depends on which mutation was called, not on what changed. Adding a role to user X sends `role.users.added` from `addRoleToUsers` but `user.roles.added` from `addUserToRoles`. Receivers have to subscribe to both and handle them the same way.
+  - 16 public event types to document and support, the most of any option.
+  - No other provider we looked at names events after the API call (see "What the research shows").
 
 ### N1: one event per kind of link, ignoring call direction (10 events)
 
@@ -150,7 +190,9 @@ Graph's model:
 - The research shows the providers with fine-grained events (Auth0, WorkOS) still leave ordering and duplicates to the receiver, so their extra event types don't give receivers stronger guarantees.
 - The customer re-checks all of a user's roles on any change, and N3 maps onto that exactly.
 
-If the team prefers names that match the industry, **N1** is the fallback. It's close to Auth0's catalog and still cuts the 16 events to 10 without losing anything.
+If the team prefers names that match the industry, **N1** is the fallback. It's close to Auth0's catalog and still cuts N0's 16 events to 10 without losing anything.
+
+**N0** is the most direct to build, but it exposes the Admin API's call direction as part of the public event list. That makes receivers subscribe to two events for one kind of change, and it's the hardest list to change later.
 
 ## Sources
 
