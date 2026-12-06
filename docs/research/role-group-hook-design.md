@@ -16,6 +16,49 @@ Context: [authgear/authgear-server#5867](https://github.com/authgear/authgear-se
   - `createRole` / `createGroup`
   - deleting or anonymizing a user, which are covered by `user.deleted` / `user.anonymized`
 
+## Where a user's roles appear today
+
+There are two queries, both in `pkg/lib/rolesgroups/store_role_user.go`:
+
+- **`ListRolesByUserID`** returns **direct roles** only, from the `_auth_user_role` table.
+- **`ListEffectiveRolesByUserID`** returns **direct roles plus roles from the user's groups** (`_auth_user_group` → `_auth_group_role`), with duplicates removed by role key.
+
+For example, Alice has `reader` assigned directly and is in the `admin` group, which has `user:create` and `user:delete`. Her direct roles are `[reader]`; her effective roles are `[reader, user:create, user:delete]`.
+
+### Effective roles
+
+| Surface | Where |
+|---|---|
+| Admin API `User.effectiveRoles` | `pkg/admin/graphql/user.go` |
+| Admin API `users(roleKeys: [...])` filter (the search index stores effective role keys) | `pkg/lib/search/reindex/source_provider.go` |
+| ID token claim `https://authgear.com/claims/user/roles` | `pkg/lib/oauth/oidc/id_token.go` |
+| `/oauth2/userinfo` (same claim) | `pkg/lib/oauth/oidc/id_token.go` |
+| Backend integration header `X-Authgear-User-Roles` | `pkg/resolver/handler/resolve.go` |
+| Portal: users list page, role column | `portal/src/graphql/adminapi/query/usersListQuery.graphql` |
+
+The token, userinfo and header rows go through `UserInfoService` (`pkg/lib/userinfo`), which caches in Redis. Role and group mutations clear the cache for affected users.
+
+### Direct roles only
+
+| Surface | Where |
+|---|---|
+| Admin API `User.roles` | `pkg/admin/graphql/user.go` |
+| The `roles` field on the user object in **every hook payload** (non-blocking webhooks, blocking hooks, Deno hooks) | `pkg/lib/event/resolve.go` → `user.Queries.GetMany` |
+| User export (`roles` in CSV and NDJSON) | `user.Queries.GetPageForExport` |
+| User import (sets direct roles with `ResetUserRole`) | `pkg/lib/userimport` |
+| Portal: user details page, roles tab (where roles are assigned) | `portal/src/graphql/adminapi/query/userQuery.graphql` |
+
+### What this means for the design
+
+- Everything that **controls access** uses effective roles: tokens, userinfo and the resolver header.
+- Everything that **describes the data as stored** uses direct roles: `User.roles`, export and import, and the portal's assignment UI. That split is consistent.
+- **Hook payloads are the exception.** They're the only place a receiver sees roles without asking for them, and they show direct roles only. A receiver who trusts `payload.user.roles` misses every role granted through a group. This pitfall exists today, separately from #5867, but the new events make it more likely to bite.
+
+**Open question:** how should receivers of the new events get effective roles?
+
+1. **Docs only.** State that receivers must call `User.effectiveRoles` and must not rely on `payload.user.roles`. No code change.
+2. **Add `effective_roles` to the hook user object.** Additive and non-breaking, so it also fixes the pitfall for existing events. Costs one more query for every hook delivery that includes a user.
+
 ## How other providers design these events
 
 | Provider | Role and group events | Granularity | Fan-out when a role is added to a group | Delivery promise |
