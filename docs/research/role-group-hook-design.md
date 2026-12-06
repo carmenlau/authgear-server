@@ -70,7 +70,12 @@ The token, userinfo and header rows go through `UserInfoService` (`pkg/lib/useri
 | **Keycloak** | Admin events grouped by **resource type and operation**: `GROUP_MEMBERSHIP`, `REALM_ROLE_MAPPING` and `CLIENT_ROLE_MAPPING`, each with `CREATE` / `DELETE`. The resource path tells apart a role mapped to a user from one mapped to a group | A few resource types, with the action as a field | None; it's one admin event | No webhooks built in; they come from an extension (p2-inc/keycloak-events) |
 | **Microsoft Graph** | Change notifications on `/groups/{id}/members` and `/users/{id}`. "Basic" notifications carry **only the ID**, and you fetch the rest (`members@delta`) | One kind of notification per resource | Notifies on the group; no per-member fan-out | Designed as "something changed, go fetch it" |
 
-**What we didn't check:** whether Auth0's bulk Management API calls (e.g. assigning one role to many users) send one event per user or one in total. Their payload holds a single `user` and a single `role`, which suggests one per user, but this isn't confirmed.
+**Auth0 bulk calls send one event per user, capped at 100 per call.** Their docs don't say so in words, but it follows from two things they do document:
+
+- The `user.role.assigned` payload holds exactly one `data.object.user` and one `data.object.role`, not lists. A call that assigns a role to several users can only be reported as one event per user.
+- The bulk endpoints are capped: `POST /roles/{id}/users` accepts at most 100 users per call, and `POST /users/{id}/roles` at most 100 roles. One call can therefore send at most 100 events.
+
+So Auth0 keeps per-pair events and bounds the fan-out by limiting the input size. For us, the equivalent would be keeping per-user events and adding a maximum length to `userIDs` in `addRoleToUsers` and similar mutations. Those have no limit today, so adding one would be a breaking change to the Admin API. We haven't confirmed this by testing against a real tenant.
 
 ### What the research shows
 
@@ -154,6 +159,8 @@ If the team prefers names that match the industry, **N1** is the fallback. It's 
 - [Auth0 user.role.assigned](https://auth0.com/docs/events/user/user.role.assigned)
 - [Auth0 group.member.added](https://auth0.com/docs/events/group/group.member.added)
 - [Auth0 events best practices](https://auth0.com/docs/customize/events/events-best-practices)
+- [Auth0 Management API: Assign users to a role](https://auth0.com/docs/api/management/v2/roles/post-role-users)
+- [Auth0 Management API: Assign roles to a user](https://auth0.com/docs/api/management/v2/users/post-user-roles)
 - [WorkOS events](https://workos.com/docs/events)
 - [WorkOS data syncing (webhooks vs Events API)](https://workos.com/docs/events/data-syncing)
 - [WorkOS roles and permissions](https://workos.com/docs/authkit/roles-and-permissions.md)
