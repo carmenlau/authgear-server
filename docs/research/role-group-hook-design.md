@@ -7,6 +7,7 @@ Context: [authgear/authgear-server#5867](https://github.com/authgear/authgear-se
 ## Background
 
 - **The concern:** adding a role to a group could send one webhook per member. For example, a 1k-member group means 1k webhooks from a single Admin API call.
+- **Terms:** *effective roles* are defined in `docs/specs/roles-groups.md`: a user's direct roles plus the roles of their groups. The **affected users** of a change are the users whose effective roles may have changed because of it. This is a new term, and `affected_user_ids` uses it.
 - **Decisions so far:**
   - **One webhook per mutation.** Each Admin API mutation sends exactly one webhook. Affected users are listed in `affected_user_ids`, capped at 1,000. Above the cap, `affected_user_ids_truncated: true` tells the receiver to page through the Admin API (`Group.users`, `Role.users`). Delete events are the exception and may send the full list, because a deleted group or role can't be queried afterwards.
   - **Events are a prompt to re-check, not a change log.** Non-blocking webhooks have no ordering and no retry. That's true of every event today, not just these. Every event does carry a `seq` number, which receivers can use to drop stale events (see "Conventions in the existing event catalog"). Receivers should re-read `User.effectiveRoles` for the affected users instead of applying changes in order.
@@ -31,7 +32,7 @@ For example, Alice has `reader` assigned directly and is in the `admin` group, w
 |---|---|
 | Admin API `User.effectiveRoles` | `pkg/admin/graphql/user.go` |
 | Admin API `users(roleKeys: [...])` filter (the search index stores effective role keys) | `pkg/lib/search/reindex/source_provider.go` |
-| ID token claim `https://authgear.com/claims/user/roles` | `pkg/lib/oauth/oidc/id_token.go` |
+| ID token and JWT access token claim `https://authgear.com/claims/user/roles` | `pkg/lib/oauth/oidc/id_token.go`, `pkg/lib/oauth/token_encoding.go` |
 | `/oauth2/userinfo` (same claim) | `pkg/lib/oauth/oidc/id_token.go` |
 | Backend integration header `X-Authgear-User-Roles` | `pkg/resolver/handler/resolve.go` |
 | Portal: users list page, role column | `portal/src/graphql/adminapi/query/usersListQuery.graphql` |
@@ -242,7 +243,7 @@ hook:
 The handler sketches use two helpers the customer would write:
 
 - `affectedUsers(event)` returns `payload.affected_user_ids`. If `affected_user_ids_truncated` is true, it pages through `Group.users` or `Role.users` in the Admin API instead.
-- `recheck(userIDs)` reads `User.effectiveRoles` from the Admin API for each user and updates the customer's own database. It skips an event whose `seq` is older than the last one already applied for that user.
+- `recheck(userIDs)` reads `User.effectiveRoles` from the Admin API and updates the customer's own database. It can fetch many users in one request with the `nodes(ids: [...])` query, after turning each user ID into an Admin API node ID. It skips an event whose `seq` is older than the last one already applied for that user.
 
 ### UC1: keep the app's permissions in sync
 
@@ -257,7 +258,7 @@ The handler sketches use two helpers the customer would write:
 | N2 | All 7 events | `group.role.changed` with `action: "added"` | Same |
 | N3 | `role_assignment.updated` | `role_assignment.updated` with `change_type: "group.role.added"` | Same |
 
-The handler is the same one line in every option; only the subscription list differs. Subscribing with `"*"` would also work, but then the handler receives every other event type in the catalog too.
+The handler is the same one line in every option; only the subscription list differs. Subscribing with `"*"` would also work, but then the handler receives every other event type in the catalog too. The portal creates new non-blocking handlers with `"*"` by default, so many customers would receive the new events without changing anything.
 
 ```ts
 app.post("/hooks/authgear", async (req, res) => {
@@ -352,13 +353,59 @@ If the change is a delete (`group.deleted` in N0, N1 and N2, or `change_type: "g
 
 - N1 is the only option that follows every convention in the existing catalog. It's also the closest to Auth0, so it matches both our own style and the industry.
 - The catalog already chose specific events over one event with a type field, e.g. separate `identity.email.*`, `identity.phone.*` and `identity.username.*` events. N3 would be the first event to go the other way.
-- N3's main advantage, subscribing once, is small in practice: it means listing 10 names in the hook config instead of 1.
+- N3's main advantage, subscribing once, is small in practice: it means listing 10 names in the hook config instead of 1, and handlers created in the portal subscribe to `"*"` by default anyway.
 
 **N3** is still a reasonable choice if the team cares more about the smallest public API surface than about matching the catalog.
 
 **N0** is the most direct to build, but it exposes the Admin API's call direction as part of the public event list. That makes receivers subscribe to two events for one kind of change, and it's the hardest list to change later.
 
 **N2** is the least consistent and isn't recommended.
+
+## Review against the `api-design` skill
+
+The recommended design (N1) checked against `.claude/skills/api-design/SKILL.md`. Checklist sections B–E and I don't apply, except where noted: these are webhook events, not a new config struct, GraphQL type, HTTP endpoint or persistent entity.
+
+| # | Item | Status | Notes |
+|---|---|---|---|
+| A1 | Terms defined | PASS after fix | "Effective roles" is defined in `roles-groups.md`. "Affected users" was new and undefined; it's now defined in "Background". |
+| A2 | Names explain themselves | PASS | `<group or role>.<member>.<verb>`: `group.user.added` means a user was added to a group. The Admin API already has `Group.users` and `Role.users`, so a role "containing" users isn't a new idea. |
+| A3 | No synonyms | PASS | "Members" in prose means the users of a group; payloads only use `user`, `role` and `group`. |
+| A4 | snake_case in JSON and YAML | PASS | |
+| B8 | Config stays backward compatible | PASS | The hook config's `events` list only accepts known names (`pkg/lib/config/hook.go`). The new names are added to it; nothing is removed. |
+| F19 | Nothing existing breaks | WARN | Handlers subscribed to `"*"` start receiving 10 new event types. The portal creates handlers with `"*"` by default. This isn't breaking, since a receiver should ignore types it doesn't know, but the spec doesn't say so. See Q1. |
+| G21 | Least surprise | FAIL (existing problem) | `payload.user.roles` in every hook holds direct roles only, while tokens hold effective roles (see "Where a user's roles appear today"). `docs/specs/event_use_cases.md` even has an example that allows login based on `user.roles.includes("sales")`. That example fails for users who get `sales` through a group. This isn't caused by the new events, but they make it more visible. See Q2. |
+| G22 | Few calls per logical operation | PASS after fix | Re-checking many users doesn't need one call per user: the Admin API's `nodes(ids: [...])` query fetches many users in one request. The use cases now say so. |
+| G23 | Shapes match similar APIs | PASS | Roles and groups are full objects, as `identity` is in other events. Users are `affected_user_ids` instead of full objects; this is a deliberate exception, explained under "Consistency with the existing catalog". |
+| H24 | Matches existing specs | FAIL until the specs are updated | `roles-groups.md` says "The CRUD of Roles and Groups DO NOT generate events." `role.deleted`, `role.updated`, `group.deleted` and `group.updated` contradict it. See "Specs to update". |
+| H25 | Deviations called out | PASS | The `affected_user_ids` exception and the truncation rule for delete events are both explained. |
+
+**Spec writing conventions:**
+- **Verify before asserting:** one earlier claim in these notes was wrong. The roles claim is in the JWT access token as well as the ID token (`pkg/lib/oauth/token_encoding.go`). This is now fixed in "Where a user's roles appear today".
+- **Flag states that do nothing:** see Q3.
+
+### Questions for the team
+
+These need a decision before the spec is written:
+
+1. **Q1: `"*"` subscribers.** Should the spec state that receivers must ignore event types they don't recognize? If yes, new event types are safe to add without notice. If no, adding them needs a release note.
+2. **Q2: `payload.user.roles`.** Pick one:
+   - **(a)** Add `effective_roles` to the user object in every hook payload. This also fixes the `event_use_cases.md` example, but costs one more query per hook delivery that includes a user.
+   - **(b)** Document that `roles` holds direct roles only, and fix the example to read the `https://authgear.com/claims/user/roles` claim or call the Admin API instead.
+3. **Q3: changes that change nothing.** `addRoleToUsers` uses `ON CONFLICT DO NOTHING`, so adding a role a user already has succeeds without changing anything. Should that still send `role.user.added`?
+   - Suggestion: send events only for links that were actually added or removed, and send no event at all if none were. Otherwise receivers re-check users for nothing.
+   - A related case: adding a role to a group with no members changes nobody's effective roles, but the link did change. Suggestion: still send the event, with an empty `affected_user_ids`, because UC4-style mirroring cares about links even when no user is affected.
+
+### Specs to update when this becomes a spec
+
+| Spec | Change |
+|---|---|
+| `docs/specs/event.md` | Add the 10 events to the non-blocking event list, each with a payload example |
+| `docs/specs/event_models.md` | Add `Role` and `Group` models. Depending on Q2, add `effective_roles` to `User` or say that `roles` holds direct roles only |
+| `docs/specs/roles-groups.md` | Replace "The CRUD of Roles and Groups DO NOT generate events" with a link to the new events. Its claim that role and group changes "DO NOT trigger reindexing" is also out of date: the code reindexes affected users. |
+| `docs/specs/hook.md` | Say whether receivers must ignore unknown event types (Q1). Separately, the retry and redelivery behaviour it describes (lines ~319 and ~396) doesn't exist in the code; that's a separate issue. |
+| `docs/specs/event_use_cases.md` | Fix the "allow login by role" example, depending on Q2 |
+
+The hook config's list of allowed event names (`pkg/lib/config/hook.go`) also needs the new names. That's a config schema change, so the `update-configs` skill applies when implementing.
 
 ## Sources
 
