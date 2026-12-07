@@ -228,6 +228,124 @@ Graph's model:
   - Customers can't filter by kind when subscribing; they get all of them and filter in code.
   - Which of `roles` and `groups` is present depends on `change_type`, so the docs need one schema per value.
 
+## Use cases
+
+How a customer would use the webhook under each option. Subscriptions are shown as the `events` list of a non-blocking handler in `authgear.yaml`:
+
+```yaml
+hook:
+  non_blocking_handlers:
+    - events: [ ... ]
+      url: "https://myapp.example.com/hooks/authgear"
+```
+
+The handler sketches use two helpers the customer would write:
+
+- `affectedUsers(event)` returns `payload.affected_user_ids`. If `affected_user_ids_truncated` is true, it pages through `Group.users` or `Role.users` in the Admin API instead.
+- `recheck(userIDs)` reads `User.effectiveRoles` from the Admin API for each user and updates the customer's own database. It skips an event whose `seq` is older than the last one already applied for that user.
+
+### UC1: keep the app's permissions in sync
+
+**Who:** the customer in #5867. Their app stores each user's permissions and must update them whenever a user's effective roles might have changed, whether the change is direct or through a group.
+
+**Example action:** an admin adds the `user:delete` role to the `admin` group, which has 40 members.
+
+| | Subscribe to | Events received for the example | Handler |
+|---|---|---|---|
+| N0 | All 16 events | `group.role.added` (or `role.group.added` if the admin used `addRoleToGroups`) | `recheck(affectedUsers(event))` for every event type |
+| N1 | All 10 events | `group.role.added` | Same |
+| N2 | All 7 events | `group.role.changed` with `action: "added"` | Same |
+| N3 | `role_assignment.updated` | `role_assignment.updated` with `change_type: "group.role.added"` | Same |
+
+The handler is the same one line in every option; only the subscription list differs. Subscribing with `"*"` would also work, but then the handler receives every other event type in the catalog too.
+
+```ts
+app.post("/hooks/authgear", async (req, res) => {
+  res.sendStatus(200); // acknowledge first; delivery is not retried
+  await recheck(await affectedUsers(req.body));
+});
+```
+
+### UC2: cut off access as soon as a privileged role is lost
+
+**Who:** a customer who signs users out of an internal tool, or clears a cache, when a user loses the `admin` role. They only care about changes that can **take a role away**.
+
+**Example action:** an admin removes Bob from the `ops` group, which grants `admin`. Bob might still have `admin` directly or through another group.
+
+| | Subscribe to | Events received for the example | Filter in code |
+|---|---|---|---|
+| N0 | 10 events: the 6 `*.removed` link events, `role.deleted`, `group.deleted`, `role.updated`, `group.updated` | `group.user.removed` (or `user.group.removed`, depending on the mutation used) | None |
+| N1 | 7 events: `role.user.removed`, `group.user.removed`, `group.role.removed`, `role.deleted`, `group.deleted`, `role.updated`, `group.updated` | `group.user.removed` | None |
+| N2 | All 7 events; receives "added" changes too | `group.user.changed` with `action: "removed"` | Drop events where `action` is `"added"` |
+| N3 | `role_assignment.updated`; receives every kind of change | `role_assignment.updated` with `change_type: "group.user.removed"` | Keep only `change_type` values ending in `.removed`, `.deleted` or `.updated` |
+
+In every option the handler then calls `recheck` and only signs Bob out if `admin` is no longer in his effective roles. The event can't decide this on its own: the payload names the `ops` group, not the `admin` role, and Bob may still have `admin` some other way.
+
+`role.updated` and `group.updated` are included because renaming a role's key changes the key that appears in tokens.
+
+### UC3: post group changes to a chat channel
+
+**Who:** a security team that wants a message like "Alice was added to the `admin` group by the Admin API" whenever the `admin` group's members change.
+
+**Example action:** an admin adds Alice to the `admin` group.
+
+| | Subscribe to | Events received for the example | Filter in code |
+|---|---|---|---|
+| N0 | `group.user.added`, `group.user.removed`, `user.group.added`, `user.group.removed` | `group.user.added` from `addGroupToUsers`, or `user.group.added` from `addUserToGroups` | Keep events where `group` is `admin`, or `groups[]` contains `admin`; the field differs by event |
+| N1 | `group.user.added`, `group.user.removed` | `group.user.added` | Keep events where `groups[]` contains `admin` |
+| N2 | `group.user.changed` | `group.user.changed` with `action: "added"` | Keep events where `groups[]` contains `admin`; take the verb from `action` |
+| N3 | `role_assignment.updated` | `role_assignment.updated` with `change_type: "group.user.added"` | Keep `group.user.*` change types where `groups[]` contains `admin` |
+
+```ts
+// N1
+const verb = event.type === "group.user.added" ? "added to" : "removed from";
+for (const id of await affectedUsers(event)) {
+  const user = await adminAPI.getUser(id); // payload has IDs only
+  await chat.post(`${user.email} was ${verb} admin (by ${event.context.triggered_by})`);
+}
+```
+
+In every option the handler calls the Admin API for each user's name or email, because payloads carry user IDs only. Under N0, `user.group.added` covers exactly one user, so it could carry the full `user` object and skip that call. That only helps half of the events, though, because the same change can also arrive as `group.user.added`.
+
+### UC4: mirror group membership to another system
+
+**Who:** a customer who keeps a matching team in another tool for each Authgear group, e.g. a chat channel per group. Only membership matters; roles don't.
+
+**Example action:** an admin removes Carol from the `support` group.
+
+| | Subscribe to | Filter in code |
+|---|---|---|
+| N0 | `group.user.added`, `group.user.removed`, `user.group.added`, `user.group.removed`, `group.deleted`, `group.updated` | None |
+| N1 | `group.user.added`, `group.user.removed`, `group.deleted`, `group.updated` | None |
+| N2 | `group.user.changed`, `group.deleted`, `group.updated` | None; branch on `action` |
+| N3 | `role_assignment.updated` | Keep `change_type` values `group.user.added`, `group.user.removed`, `group.deleted` and `group.updated` |
+
+The handler adds or removes each user in `affectedUsers(event)` from the matching team. `group.deleted` removes the whole team, and `group.updated` renames it when the group's key changes. This use case doesn't need `effectiveRoles`, because the payload says exactly which group changed.
+
+### UC5: a change that affects a very large group
+
+**Who:** any of the customers above.
+
+**Example action:** an admin adds the `reader` role to the `all-staff` group, which has 5,000 members.
+
+This works the same way in every option. One webhook arrives, with the first 1,000 user IDs in `affected_user_ids` and `affected_user_ids_truncated: true`. `affectedUsers(event)` sees the flag and pages through `Group.users` in the Admin API to get all 5,000 members.
+
+If the change is a delete (`group.deleted` in N0, N1 and N2, or `change_type: "group.deleted"` in N3), the group can no longer be queried. So the payload carries the full member list and is never cut off (see "Background").
+
+### What the use cases show
+
+| | UC1 sync everything | UC2 removals only | UC3 one group, readable | UC4 membership only |
+|---|---|---|---|---|
+| N0 | 16 names to list | 10 names; same change under two names | Two event types for one change, different field names | 6 names |
+| N1 | 10 names to list | 7 names; no filtering | 2 names; one field to check | 4 names; no filtering |
+| N2 | 7 names | Must filter out additions in code | 1 name; read `action` | 3 names |
+| N3 | **1 name** | Must filter in code | Must filter in code | Must filter in code |
+
+- **N3** is easiest when the customer wants everything (UC1). Every narrower use case has to filter in code, because the subscription can't say which kinds of change to send.
+- **N1** costs a longer list for UC1, but every narrower use case (UC2–UC4) is a short subscription with little or no filtering.
+- **N0** makes every narrower use case handle the same change under two event names.
+- **N2** sits between N1 and N3, and still needs filtering for UC2.
+
 ## Recommendation
 
 **N1.** After checking consistency, this changes from the earlier recommendation of N3:
