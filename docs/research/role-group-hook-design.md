@@ -9,7 +9,7 @@ Context: [authgear/authgear-server#5867](https://github.com/authgear/authgear-se
 - **The concern:** adding a role to a group could send one webhook per member. For example, a 1k-member group means 1k webhooks from a single Admin API call.
 - **Decisions so far:**
   - **One webhook per mutation.** Each Admin API mutation sends exactly one webhook. Affected users are listed in `affected_user_ids`, capped at 1,000. Above the cap, `affected_user_ids_truncated: true` tells the receiver to page through the Admin API (`Group.users`, `Role.users`). Delete events are the exception and may send the full list, because a deleted group or role can't be queried afterwards.
-  - **Events are a prompt to re-check, not a change log.** Non-blocking webhooks have no ordering and no retry. That's true of every event today, not just these. Receivers should re-read `User.effectiveRoles` for the affected users instead of applying changes in order.
+  - **Events are a prompt to re-check, not a change log.** Non-blocking webhooks have no ordering and no retry. That's true of every event today, not just these. Every event does carry a `seq` number, which receivers can use to drop stale events (see "Conventions in the existing event catalog"). Receivers should re-read `User.effectiveRoles` for the affected users instead of applying changes in order.
 - **No events for:**
   - user import, which uses `RawCommands` and sends no webhooks today
   - blocking hook mutations, which are covered by `user.created`
@@ -83,45 +83,79 @@ So Auth0 keeps per-pair events and bounds the fan-out by limiting the input size
 2. **Nobody names events after the API call.** Auth0 and Okta name the link that changed (user–role, group–member, group–role), not the direction of the call. Auth0 has `group.member.added` but no separate `user.group.added`. Option N0 below has 16 events because it copies the mutations' direction, and that's the part the other options cut.
 3. **Nobody promises ordering on webhooks.** Auth0 and WorkOS both push ordering and duplicate removal onto the receiver. Graph goes further and treats notifications as a prompt to fetch the current state. That supports our "prompt to re-check" contract.
 
+## Conventions in the existing event catalog
+
+Taken from `docs/specs/event.md` and the event types in `pkg/api/event`. Any new events should follow these unless there's a reason not to.
+
+| # | Convention | Examples |
+|---|---|---|
+| E1 | Names are `<namespace>.<thing>.<verb>`, dot-separated, lowercase snake_case | `identity.email.added`, `project.domain.verified`, `rate_limit.blocked` |
+| E2 | The middle segment is **singular**, even when the payload holds a list | `user.session.terminated` carries `sessions[]` |
+| E3 | Verbs are past tense: `created` / `deleted` / `updated` for entities, `added` / `removed` for things attached to a user. **No event uses `changed`.** | `user.created`, `identity.phone.removed`, `user.profile.updated` |
+| E4 | `user.*` events are about **exactly one user**: the payload has a `user` object and `context.user_id` is set | `user.created`, `user.session.terminated` |
+| E5 | The catalog prefers **many specific events** over one event with a type field | `identity.email.added`, `identity.phone.added` and `identity.username.added` are separate events, not one `identity.added` with a type |
+| E6 | Payloads carry **full objects**, not references | `user`, `identity`, `sessions[]` |
+| E7 | One operation sends one event, even when it touches many things; a flat enum field says which kind | `user.session.terminated` with `sessions[]` and `termination_type` |
+| E8 | Events not about one user have no `context.user_id` | `project.app.created`, `usage.alert.triggered` |
+
+Every event also has a `seq` field, taken from a database sequence (`_auth_event_sequence`) just before the transaction commits. Receivers can use it to drop stale events. It isn't a strict guarantee, because two requests can commit in a different order from the one their numbers were taken in.
+
 ## Options for the event list
 
-| Option | Events | Naming | Subscription filtering | Closest precedent |
-|---|---|---|---|---|
-| N0 | 16 | One per Admin API mutation | Per mutation | Our own `admin_api.mutation.*` audit events |
-| N1 | 10 | One per kind of link | Per link and action | Auth0 |
-| N2 | 7 | One per kind of link, action as a field | Per link | Keycloak |
-| N3 | 1 | One event, cause as data | None | Microsoft Graph |
+All options share the same rules: one webhook per mutation, `affected_user_ids` capped with a `truncated` flag, and the "prompt to re-check" contract. They differ only in how the event types are named and split.
 
-All four options share the same rules: one webhook per mutation, `affected_user_ids` capped with a `truncated` flag, and the "prompt to re-check" contract. They differ only in how the event types are named and split.
+### Consistency with the existing catalog
+
+This compares the options **after** the adjustments described in each section below.
+
+| Convention | N0 (16 events) | N1 (10 events) | N2 (7 events) | N3 (1 event) |
+|---|---|---|---|---|
+| E1 `<namespace>.<thing>.<verb>` | ✅ | ✅ | ✅ | ⚠️ two segments, like `rate_limit.blocked` |
+| E2 singular middle segment | ✅ | ✅ | ✅ | n/a |
+| E3 existing verbs, no `changed` | ✅ | ✅ | ❌ needs a new verb such as `changed` | ✅ |
+| E4 `user.*` means exactly one user | ✅ only the single-user mutations use `user.*` | ✅ no `user.*` events | ✅ no `user.*` events | ✅ not under `user.*` |
+| E5 many specific events | ✅ | ✅ | ⚠️ action moves into a field | ❌ everything in one event |
+| E6 full objects | ✅ roles and groups; users as IDs | same as N0 | same as N0 | same as N0 |
+| E7 one event per operation, flat enum for the kind | ✅ | ✅ | ✅ `action` field | ✅ `change_type` field |
+| E8 no `context.user_id` | ✅ | ✅ | ✅ | ✅ |
+| **Overall** | Fits the naming, but splits one kind of change across two events | **Most consistent** | Least consistent | Fits the rules, but goes against the catalog's preference for specific events |
+
+**One deliberate exception in every option:** users appear as `affected_user_ids`, not full `user` objects (E6). Up to 1,000 full user objects would make the payload very large and add a query per user. The receiver re-reads users anyway under the "prompt to re-check" contract.
 
 ### N0: one event per Admin API mutation (16 events)
 
-Each mutation that can change a user's roles maps to its own event. The subject of the name is the single item in the mutation.
+Each mutation that can change a user's roles maps to its own event. The namespace is the single item in the mutation, and the middle segment is what it was linked to.
 
 | Admin API mutation | Event | Payload | `affected_user_ids` |
 |---|---|---|---|
-| `addRoleToUsers(roleKey, userIDs[])` | `role.users.added` | `role`, `users[]` | the input users |
-| `removeRoleFromUsers(roleKey, userIDs[])` | `role.users.removed` | `role`, `users[]` | the input users |
-| `addUserToRoles(userID, roleKeys[])` | `user.roles.added` | `user`, `roles[]` | `[user]` |
-| `removeUserFromRoles(userID, roleKeys[])` | `user.roles.removed` | `user`, `roles[]` | `[user]` |
-| `addGroupToUsers(groupKey, userIDs[])` | `group.users.added` | `group`, `users[]` | the input users |
-| `removeGroupFromUsers(groupKey, userIDs[])` | `group.users.removed` | `group`, `users[]` | the input users |
-| `addUserToGroups(userID, groupKeys[])` | `user.groups.added` | `user`, `groups[]` | `[user]` |
-| `removeUserFromGroups(userID, groupKeys[])` | `user.groups.removed` | `user`, `groups[]` | `[user]` |
-| `addRoleToGroups(roleKey, groupKeys[])` | `role.groups.added` | `role`, `groups[]` | members of those groups |
-| `removeRoleFromGroups(roleKey, groupKeys[])` | `role.groups.removed` | `role`, `groups[]` | members of those groups |
-| `addGroupToRoles(groupKey, roleKeys[])` | `group.roles.added` | `group`, `roles[]` | members of the group |
-| `removeGroupFromRoles(groupKey, roleKeys[])` | `group.roles.removed` | `group`, `roles[]` | members of the group |
+| `addRoleToUsers(roleKey, userIDs[])` | `role.user.added` | `role` | the input users |
+| `removeRoleFromUsers(roleKey, userIDs[])` | `role.user.removed` | `role` | the input users |
+| `addUserToRoles(userID, roleKeys[])` | `user.role.added` | `roles[]` | `[user]` |
+| `removeUserFromRoles(userID, roleKeys[])` | `user.role.removed` | `roles[]` | `[user]` |
+| `addGroupToUsers(groupKey, userIDs[])` | `group.user.added` | `group` | the input users |
+| `removeGroupFromUsers(groupKey, userIDs[])` | `group.user.removed` | `group` | the input users |
+| `addUserToGroups(userID, groupKeys[])` | `user.group.added` | `groups[]` | `[user]` |
+| `removeUserFromGroups(userID, groupKeys[])` | `user.group.removed` | `groups[]` | `[user]` |
+| `addRoleToGroups(roleKey, groupKeys[])` | `role.group.added` | `role`, `groups[]` | members of those groups |
+| `removeRoleFromGroups(roleKey, groupKeys[])` | `role.group.removed` | `role`, `groups[]` | members of those groups |
+| `addGroupToRoles(groupKey, roleKeys[])` | `group.role.added` | `group`, `roles[]` | members of the group |
+| `removeGroupFromRoles(groupKey, roleKeys[])` | `group.role.removed` | `group`, `roles[]` | members of the group |
 | `deleteRole` | `role.deleted` | `role`, `groups[]` that had it | direct holders plus members of those groups |
 | `deleteGroup` | `group.deleted` | `group`, `roles[]` it granted | members |
 | `updateRole` (key changed) | `role.updated` | `role`, `old_key` | direct holders plus members of groups that have it |
 | `updateGroup` (key changed) | `group.updated` | `group`, `old_key` | members |
 
+`role`, `group`, `roles[]` and `groups[]` are full objects (`id`, `key`, `name`, `description`).
+
+**Adjusted for consistency:**
+- The middle segment is now singular (`role.user.added`, not `role.users.added`) (E2).
+- The `user.*` events (`user.role.added`, `user.group.added`) come from mutations on a single user, so they don't break E4. Their payload could also include the full `user` object, which would make them match other `user.*` events exactly.
+
 - **Pros:**
   - Each event maps one-to-one to a mutation, so it's the simplest to implement: one new payload type next to each existing `admin_api.mutation.*` dispatch.
   - The payload matches the mutation's input exactly, so it's easy to document and test.
 - **Cons:**
-  - The event type depends on which mutation was called, not on what changed. Adding a role to user X sends `role.users.added` from `addRoleToUsers` but `user.roles.added` from `addUserToRoles`. Receivers have to subscribe to both and handle them the same way.
+  - The event type depends on which mutation was called, not on what changed. Adding a role to user X sends `role.user.added` from `addRoleToUsers` but `user.role.added` from `addUserToRoles`. Receivers have to subscribe to both and handle them the same way.
   - 16 public event types to document and support, the most of any option.
   - No other provider we looked at names events after the API call (see "What the research shows").
 
@@ -129,70 +163,84 @@ Each mutation that can change a user's roles maps to its own event. The subject 
 
 Like Auth0, but each event carries lists so one mutation still sends one webhook.
 
-| Event | Sent by |
-|---|---|
-| `user_role.added` / `.removed` | `addRoleToUsers`, `addUserToRoles` and the matching removes |
-| `user_group.added` / `.removed` | `addGroupToUsers`, `addUserToGroups` and the matching removes |
-| `group_role.added` / `.removed` | `addRoleToGroups`, `addGroupToRoles` and the matching removes |
-| `role.updated` / `.deleted` | `updateRole` (key changed), `deleteRole` |
-| `group.updated` / `.deleted` | `updateGroup` (key changed), `deleteGroup` |
+| Event | Sent by | Payload |
+|---|---|---|
+| `role.user.added` / `.removed` | `addRoleToUsers`, `addUserToRoles` and the matching removes | `roles[]` |
+| `group.user.added` / `.removed` | `addGroupToUsers`, `addUserToGroups` and the matching removes | `groups[]` |
+| `group.role.added` / `.removed` | `addRoleToGroups`, `addGroupToRoles` and the matching removes | `groups[]`, `roles[]` |
+| `role.updated` / `.deleted` | `updateRole` (key changed), `deleteRole` | as in N0 |
+| `group.updated` / `.deleted` | `updateGroup` (key changed), `deleteGroup` | as in N0 |
+
+Every event also carries `affected_user_ids` and `affected_user_ids_truncated`.
 
 ```json
-{ "type": "user_role.added",
-  "payload": { "users": [{"id": "..."}], "roles": [{"key": "reader"}],
+{ "type": "role.user.added",
+  "payload": { "roles": [{"id": "...", "key": "reader", "name": "Reader"}],
                "affected_user_ids": ["..."], "affected_user_ids_truncated": false } }
 ```
 
+**Adjusted for consistency:**
+- `user_role.added` is now `role.user.added`, and the others follow. Joining two nouns into one namespace (`user_role`) has no precedent in the catalog. The `<namespace>.<thing>.<verb>` form matches `identity.email.added` (E1).
+- No event is under `user.*`, because one event can cover many users (E4). `group.user.added` also matches Auth0's `group.member.added`.
+- Roles and groups are full objects (E6).
+
 - The payload lists both sides. `addRoleToUsers` gives 1 role and N users; `addUserToRoles` gives 1 user and N roles. The pair count is roles × users, but one side always has a single item.
-- **Pros:** The names describe what changed. It's close to Auth0, so the shape will feel familiar. Customers can subscribe only to what they care about, e.g. just `group_role.*`.
-- **Cons:** It's still 10 events, and each receiver handles them all the same way anyway.
+- **Pros:** The names describe what changed. It's the most consistent with our catalog and close to Auth0, so the shape will feel familiar. Customers can subscribe only to what they care about, e.g. just `group.role.added` and `group.role.removed`.
+- **Cons:** It's still 10 events, and each receiver handles them all the same way anyway. Hook config only accepts exact event names or `*`, so a customer who wants all of them lists 10 names.
 
 ### N2: three link events with the action as a field (7 events)
 
-Keycloak's model: `user_role.changed`, `user_group.changed` and `group_role.changed`, each with `"action": "added" | "removed"`, plus `role.updated` / `.deleted` and `group.updated` / `.deleted` as in N1.
+Keycloak's model: `role.user.changed`, `group.user.changed` and `group.role.changed`, each with `"action": "added" | "removed"`, plus `role.updated` / `.deleted` and `group.updated` / `.deleted` as in N1.
+
+**Not adjusted:** no existing verb fits. `updated` would read as "the link was edited", and every other event names its action in the event type (E3, E5). This option needs a new verb whichever way it's named.
 
 - **Pros:** Fewer event types, and the payload stays self-describing.
-- **Cons:** Breaks the `noun.verb` naming the rest of our catalog uses (`identity.oauth.connected`, `user.profile.updated`). Customers can't subscribe to only "removed" changes.
+- **Cons:** The least consistent with our catalog. Customers can't subscribe to only "removed" changes.
 
-### N3: one event, with the reason as data (1 event, recommended)
+### N3: one event, with the kind of change as a field (1 event)
 
 Graph's model:
 
 ```json
-{ "type": "user.access.changed",
+{ "type": "role_assignment.updated",
   "payload": {
-    "cause": {
-      "type": "group_role.added",
-      "roles":  [{"id": "...", "key": "user:delete"}],
-      "groups": [{"id": "...", "key": "admin"}]
-    },
+    "change_type": "group.role.added",
+    "roles":  [{"id": "...", "key": "user:delete", "name": "Delete users"}],
+    "groups": [{"id": "...", "key": "admin", "name": "Admin"}],
     "affected_user_ids": ["..."],
     "affected_user_ids_truncated": false
   } }
 ```
 
-- `cause.type` takes the 10 values from N1 as an enum, carried as data instead of as event types.
+- `change_type` takes the 10 event names from N1 as an enum, carried as data instead of as event types.
+
+**Adjusted for consistency:**
+- `user.access.changed` is now `role_assignment.updated`. The old name broke E4, since one event covers many users, and used `changed`, which no event uses (E3).
+- The nested `cause` object is now a flat `change_type` field, following `termination_type` on `user.session.terminated` (E7).
+- `roles` and `groups` are full objects (E6).
+
 - **Pros:**
   - It fits the "prompt to re-check" contract we already decided on. Every receiver does the same thing: re-check `User.effectiveRoles` for `affected_user_ids`. One event type matches that.
-  - Customers subscribe once. A new cause later (e.g. if import starts sending events) is a new enum value, not a new event that existing customers silently miss.
+  - Customers subscribe once. A new kind of change later (e.g. if import starts sending events) is a new enum value, not a new event that existing customers silently miss.
   - Smallest public surface to support long term.
 - **Cons:**
-  - Customers can't filter by cause when subscribing; they get all of them and filter in code.
-  - Each `cause` type has its own payload shape, so the docs need one schema per cause.
-  - It reads less naturally than Auth0-style names.
-- The name `user.access.changed` is a placeholder. `user.roles.changed` or `user.authorization.changed` would also work.
+  - Goes against the catalog's habit of one event per kind of change (E5).
+  - Customers can't filter by kind when subscribing; they get all of them and filter in code.
+  - Which of `roles` and `groups` is present depends on `change_type`, so the docs need one schema per value.
 
 ## Recommendation
 
-**N3**, because:
+**N1.** After checking consistency, this changes from the earlier recommendation of N3:
 
-- We've already said these events are a prompt to re-check, not a change log.
-- The research shows the providers with fine-grained events (Auth0, WorkOS) still leave ordering and duplicates to the receiver, so their extra event types don't give receivers stronger guarantees.
-- The customer re-checks all of a user's roles on any change, and N3 maps onto that exactly.
+- N1 is the only option that follows every convention in the existing catalog. It's also the closest to Auth0, so it matches both our own style and the industry.
+- The catalog already chose specific events over one event with a type field, e.g. separate `identity.email.*`, `identity.phone.*` and `identity.username.*` events. N3 would be the first event to go the other way.
+- N3's main advantage, subscribing once, is small in practice: it means listing 10 names in the hook config instead of 1.
 
-If the team prefers names that match the industry, **N1** is the fallback. It's close to Auth0's catalog and still cuts N0's 16 events to 10 without losing anything.
+**N3** is still a reasonable choice if the team cares more about the smallest public API surface than about matching the catalog.
 
 **N0** is the most direct to build, but it exposes the Admin API's call direction as part of the public event list. That makes receivers subscribe to two events for one kind of change, and it's the hardest list to change later.
+
+**N2** is the least consistent and isn't recommended.
 
 ## Sources
 
